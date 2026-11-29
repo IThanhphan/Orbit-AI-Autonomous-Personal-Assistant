@@ -71,4 +71,4 @@ export const primaryBtnClass =
   "inline-flex h-[40px] cursor-pointer items-center justify-center gap-[8px] rounded-[10px] border border-transparent bg-primary px-[12px] text-[12px] font-semibold text-white transition-[background,transform] duration-150 hover:-translate-y-px hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:translate-y-0 min-[761px]:h-[42px] min-[761px]:px-[17px] min-[761px]:text-[13px] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary";
 
 export const panelClass =
-  "min-w-0 overflow-hidden rounded-[16px] border border-border bg-surface transition-colors duration-150";
+  "min-w-0 overflow-hidden rounded-[10px] border border-border bg-bg transition-colors duration-150";
