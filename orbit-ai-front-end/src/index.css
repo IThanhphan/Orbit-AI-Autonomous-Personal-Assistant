@@ -114,3 +114,14 @@
     }
   }
 }
+
+/* Ẩn scrollbar cho Chrome, Safari, Edge */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Ẩn scrollbar cho Firefox & IE */
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
