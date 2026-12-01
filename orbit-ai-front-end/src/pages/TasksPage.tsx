@@ -17,6 +17,7 @@ import {
   Trash2,
 } from "lucide-react";
 import {
+  formatRelativeDueDate,
   INITIAL_TASKS,
   type TaskItem,
   type TaskPriority,
@@ -407,7 +408,7 @@ export function TasksPage() {
                   <div className="flex flex-wrap items-center gap-[8px] text-[12px] text-text-muted">
                     <span className="inline-flex items-center gap-[5px]">
                       <Calendar size={13} />
-                      {task.dueDate}
+                      {formatRelativeDueDate(task.dueDate)}
                     </span>
                     {task.subtasks.length > 0 && (
                       <span className="rounded-[6px] bg-surface-muted px-[7px] py-[2px] text-[11.5px] font-medium text-text-secondary">
