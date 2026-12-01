@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import {
   Calendar,
   ChevronLeft,
@@ -8,6 +8,7 @@ import {
   FileText,
   Flag,
   FolderKanban,
+  GripVertical,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
@@ -44,10 +45,35 @@ interface HoverTooltipState {
   y: number;
 }
 
+type DragMode = "move" | "resize-left" | "resize-right";
+
+interface DragState {
+  rowId: string;
+  taskId: string;
+  mode: DragMode;
+  initialClientX: number;
+  initialStartMinutes: number;
+  initialDurationMinutes: number;
+  previewStartMinutes: number;
+  previewDurationMinutes: number;
+  hasMoved: boolean;
+}
+
+interface RowReorderState {
+  draggedId: string;
+  targetId: string;
+  position: "above" | "below";
+}
+
 const SLOT_MINUTES = 30;
 const TOTAL_SLOTS = (24 * 60) / SLOT_MINUTES; // 48 khung 30 phút
 const SLOTS = Array.from({ length: TOTAL_SLOTS }, (_, idx) => idx);
 const SLOT_COL_WIDTH = 60; // px cho mỗi khung 30 phút
+const PX_PER_MINUTE = SLOT_COL_WIDTH / SLOT_MINUTES; // 2px / phút
+const SNAP_MINUTES = 15; // Bước nhảy 15 phút khi kéo hoặc kéo giãn
+const MIN_DURATION_MINUTES = 15;
+const DRAG_THRESHOLD_PX = 4;
+const TOTAL_DAY_MINUTES = 24 * 60;
 const DEFAULT_ESTIMATED_MINUTES = 45;
 const TOOLTIP_WIDTH = 304;
 const TOOLTIP_HEIGHT = 210;
@@ -128,6 +154,14 @@ function formatHourMinute(hour: number, minute: number): string {
   return `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
 }
 
+function formatMinutesAsTime(totalMinutes: number): string {
+  const clamped = Math.max(0, Math.min(TOTAL_DAY_MINUTES, totalMinutes));
+  if (clamped === TOTAL_DAY_MINUTES) return "24:00";
+  const h = Math.floor(clamped / 60);
+  const m = clamped % 60;
+  return formatHourMinute(h, m);
+}
+
 function formatSlotLabel(slotIndex: number): string {
   const totalMinutes = slotIndex * SLOT_MINUTES;
   const h = Math.floor(totalMinutes / 60);
@@ -144,14 +178,30 @@ function formatEndTime(
     return formatHourMinute(hour, minute);
   }
   const totalMinutes = hour * 60 + minute + estimatedMinutes;
-  const endHour = Math.floor(totalMinutes / 60) % 24;
-  const endMinute = totalMinutes % 60;
-  return `${formatHourMinute(hour, minute)} – ${formatHourMinute(endHour, endMinute)}`;
+  return `${formatHourMinute(hour, minute)} – ${formatMinutesAsTime(totalMinutes)}`;
+}
+
+function updateScheduledAtTime(
+  scheduledAt: string,
+  newStartMinutes: number,
+): string {
+  const h = Math.floor(newStartMinutes / 60);
+  const m = newStartMinutes % 60;
+  const timePart = `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:00`;
+
+  if (scheduledAt.includes("T")) {
+    const datePart = scheduledAt.slice(0, 10);
+    const suffixMatch = scheduledAt.slice(19);
+    return `${datePart}T${timePart}${suffixMatch}`;
+  }
+
+  return `${scheduledAt.slice(0, 10)}T${timePart}`;
 }
 
 function buildRowsForDate(
   tasks: TaskItem[],
   selectedDateKey: string,
+  customOrderIds?: string[],
 ): PlanRow[] {
   const rows: PlanRow[] = [];
 
@@ -187,7 +237,23 @@ function buildRowsForDate(
     }
   }
 
-  return rows.sort((a, b) => a.hour * 60 + a.minute - (b.hour * 60 + b.minute));
+  // Mặc định sắp xếp theo giờ bắt đầu
+  rows.sort((a, b) => a.hour * 60 + a.minute - (b.hour * 60 + b.minute));
+
+  // Nếu người dùng đã kéo thả đổi vị trí trong ngày này -> áp dụng thứ tự tùy chỉnh
+  if (customOrderIds && customOrderIds.length > 0) {
+    const orderMap = new Map(customOrderIds.map((id, idx) => [id, idx]));
+    rows.sort((a, b) => {
+      const idxA = orderMap.get(a.id);
+      const idxB = orderMap.get(b.id);
+      if (idxA !== undefined && idxB !== undefined) return idxA - idxB;
+      if (idxA !== undefined) return -1;
+      if (idxB !== undefined) return 1;
+      return a.hour * 60 + a.minute - (b.hour * 60 + b.minute);
+    });
+  }
+
+  return rows;
 }
 
 function SubtaskFloatingTooltip({
@@ -225,7 +291,6 @@ function SubtaskFloatingTooltip({
       }}
       className="pointer-events-none fixed z-50 rounded-xl border border-border bg-surface p-3.5 text-left shadow-xl"
     >
-      {/* Badges: Status, Priority, AI */}
       <div className="mb-2 flex flex-wrap items-center gap-1.5">
         <span
           className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-medium ${statusMeta.badgeClass}`}
@@ -246,12 +311,10 @@ function SubtaskFloatingTooltip({
         )}
       </div>
 
-      {/* Subtask Title */}
       <p className="m-0 text-sm leading-snug font-semibold text-text">
         {row.title}
       </p>
 
-      {/* Parent Task */}
       {row.parentTitle && (
         <div className="mt-1.5 flex items-start gap-1.5 text-xs text-text-secondary">
           <FolderKanban size={13} className="mt-0.5 shrink-0 text-primary" />
@@ -259,7 +322,6 @@ function SubtaskFloatingTooltip({
         </div>
       )}
 
-      {/* Time & Duration */}
       <div className="mt-2.5 flex items-center justify-between border-t border-border/70 pt-2 text-xs">
         <span className="inline-flex items-center gap-1.5 font-mono font-medium text-text">
           <Clock size={12} className="text-primary" />
@@ -272,7 +334,6 @@ function SubtaskFloatingTooltip({
         )}
       </div>
 
-      {/* Note */}
       {row.note && (
         <div className="mt-2 flex items-start gap-1.5 rounded-lg bg-bg/80 p-2 text-xs text-text-secondary">
           <FileText size={12} className="mt-0.5 shrink-0 text-primary" />
@@ -284,6 +345,7 @@ function SubtaskFloatingTooltip({
 }
 
 export function PlanPage() {
+  const navigate = useNavigate();
   const [tasks, setTasks] = useState<TaskItem[]>(INITIAL_TASKS);
   const [selectedDate, setSelectedDate] = useState<string>(() =>
     toDateKey(new Date()),
@@ -292,11 +354,24 @@ export function PlanPage() {
   const [now, setNow] = useState<Date>(() => new Date());
   const [hoverState, setHoverState] = useState<HoverTooltipState | null>(null);
   const [isLeftPaneCollapsed, setIsLeftPaneCollapsed] = useState(false);
+
+  // State kéo thanh bar ngang trên timeline
+  const [dragState, setDragState] = useState<DragState | null>(null);
+
+  // State kéo thả đổi vị trí các dòng task ở cột bên trái
+  const [rowOrderByDate, setRowOrderByDate] = useState<
+    Record<string, string[]>
+  >({});
+  const [reorderState, setReorderState] = useState<RowReorderState | null>(
+    null,
+  );
+
   const timelineScrollRef = useRef<HTMLDivElement | null>(null);
+  const dragStateRef = useRef<DragState | null>(null);
+  const justDraggedRef = useRef<boolean>(false);
 
   useEffect(() => {
     const syncNow = () => setNow(new Date());
-
     const intervalId = window.setInterval(syncNow, 15_000);
 
     const handleVisibilityChange = () => {
@@ -306,12 +381,130 @@ export function PlanPage() {
     };
 
     document.addEventListener("visibilitychange", handleVisibilityChange);
-
     return () => {
       window.clearInterval(intervalId);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
   }, []);
+
+  // Xử lý di chuyển ngang (move) và kéo giãn 2 đầu (resize-left / resize-right) trên timeline
+  useEffect(() => {
+    if (!dragState) return;
+
+    const activeCursor = dragState.mode === "move" ? "grabbing" : "ew-resize";
+    document.body.style.cursor = activeCursor;
+    document.body.style.userSelect = "none";
+
+    const handlePointerMove = (e: PointerEvent) => {
+      const current = dragStateRef.current;
+      if (!current) return;
+
+      const deltaPx = e.clientX - current.initialClientX;
+      const hasMoved =
+        current.hasMoved || Math.abs(deltaPx) >= DRAG_THRESHOLD_PX;
+      const rawDeltaMinutes = deltaPx / PX_PER_MINUTE;
+      const snappedDelta =
+        Math.round(rawDeltaMinutes / SNAP_MINUTES) * SNAP_MINUTES;
+
+      if (current.mode === "move") {
+        const maxStart = Math.max(
+          0,
+          TOTAL_DAY_MINUTES - current.initialDurationMinutes,
+        );
+        const nextStart = Math.max(
+          0,
+          Math.min(maxStart, current.initialStartMinutes + snappedDelta),
+        );
+
+        const updated: DragState = {
+          ...current,
+          previewStartMinutes: nextStart,
+          hasMoved,
+        };
+        dragStateRef.current = updated;
+        setDragState(updated);
+      } else if (current.mode === "resize-right") {
+        const maxDuration = TOTAL_DAY_MINUTES - current.initialStartMinutes;
+        const nextDuration = Math.max(
+          MIN_DURATION_MINUTES,
+          Math.min(maxDuration, current.initialDurationMinutes + snappedDelta),
+        );
+
+        const updated: DragState = {
+          ...current,
+          previewDurationMinutes: nextDuration,
+          hasMoved,
+        };
+        dragStateRef.current = updated;
+        setDragState(updated);
+      } else {
+        const initialEndMinutes =
+          current.initialStartMinutes + current.initialDurationMinutes;
+        const maxStart = initialEndMinutes - MIN_DURATION_MINUTES;
+        const nextStart = Math.max(
+          0,
+          Math.min(maxStart, current.initialStartMinutes + snappedDelta),
+        );
+        const nextDuration = initialEndMinutes - nextStart;
+
+        const updated: DragState = {
+          ...current,
+          previewStartMinutes: nextStart,
+          previewDurationMinutes: nextDuration,
+          hasMoved,
+        };
+        dragStateRef.current = updated;
+        setDragState(updated);
+      }
+    };
+
+    const handlePointerUp = () => {
+      const finalState = dragStateRef.current;
+      if (finalState && finalState.hasMoved) {
+        setTasks((prev) =>
+          prev.map((task) => {
+            if (task.id !== finalState.taskId) return task;
+            return {
+              ...task,
+              subtasks: task.subtasks.map((sub) => {
+                if (sub.id !== finalState.rowId) return sub;
+                return {
+                  ...sub,
+                  scheduledAt: updateScheduledAtTime(
+                    sub.scheduledAt,
+                    finalState.previewStartMinutes,
+                  ),
+                  estimatedMinutes: finalState.previewDurationMinutes,
+                };
+              }),
+            };
+          }),
+        );
+
+        justDraggedRef.current = true;
+        window.setTimeout(() => {
+          justDraggedRef.current = false;
+        }, 120);
+      }
+
+      dragStateRef.current = null;
+      setDragState(null);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+    };
+
+    window.addEventListener("pointermove", handlePointerMove);
+    window.addEventListener("pointerup", handlePointerUp);
+    window.addEventListener("pointercancel", handlePointerUp);
+
+    return () => {
+      window.removeEventListener("pointermove", handlePointerMove);
+      window.removeEventListener("pointerup", handlePointerUp);
+      window.removeEventListener("pointercancel", handlePointerUp);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+    };
+  }, [Boolean(dragState)]);
 
   // Lăn con lăn chuột dọc -> trượt ngang khung timeline 30-phút
   useEffect(() => {
@@ -370,11 +563,16 @@ export function PlanPage() {
     return Array.from(set).sort();
   }, [tasks]);
 
+  // Danh sách đầy đủ trong ngày (dùng làm gốc khi cập nhật thứ tự kéo thả)
+  const allRowsForDate = useMemo(
+    () => buildRowsForDate(tasks, selectedDate, rowOrderByDate[selectedDate]),
+    [tasks, selectedDate, rowOrderByDate],
+  );
+
   const rows = useMemo(() => {
-    const list = buildRowsForDate(tasks, selectedDate);
-    if (statusFilter === "all") return list;
-    return list.filter((r) => r.status === statusFilter);
-  }, [tasks, selectedDate, statusFilter]);
+    if (statusFilter === "all") return allRowsForDate;
+    return allRowsForDate.filter((r) => r.status === statusFilter);
+  }, [allRowsForDate, statusFilter]);
 
   const totalEstimatedMinutes = useMemo(() => {
     return rows.reduce(
@@ -413,12 +611,107 @@ export function PlanPage() {
     );
   };
 
+  // Các hàm xử lý kéo thả đổi thứ tự hàng bên cột trái
+  const handleRowDragStart = (e: React.DragEvent, rowId: string) => {
+    setHoverState(null);
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", rowId);
+    setReorderState({ draggedId: rowId, targetId: rowId, position: "below" });
+  };
+
+  const handleRowDragOver = (e: React.DragEvent, targetRowId: string) => {
+    if (!reorderState) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+
+    const rect = e.currentTarget.getBoundingClientRect();
+    const midY = rect.top + rect.height / 2;
+    const position: "above" | "below" = e.clientY < midY ? "above" : "below";
+
+    if (
+      reorderState.targetId !== targetRowId ||
+      reorderState.position !== position
+    ) {
+      setReorderState({
+        ...reorderState,
+        targetId: targetRowId,
+        position,
+      });
+    }
+  };
+
+  const handleRowDrop = (e: React.DragEvent, targetRowId: string) => {
+    e.preventDefault();
+    if (!reorderState) return;
+
+    const { draggedId, position } = reorderState;
+    setReorderState(null);
+
+    if (draggedId === targetRowId) return;
+
+    const currentIds = allRowsForDate.map((r) => r.id);
+    const fromIndex = currentIds.indexOf(draggedId);
+    if (fromIndex === -1) return;
+
+    const nextIds = [...currentIds];
+    nextIds.splice(fromIndex, 1);
+
+    let toIndex = nextIds.indexOf(targetRowId);
+    if (toIndex === -1) return;
+    if (position === "below") {
+      toIndex += 1;
+    }
+
+    nextIds.splice(toIndex, 0, draggedId);
+
+    setRowOrderByDate((prev) => ({
+      ...prev,
+      [selectedDate]: nextIds,
+    }));
+  };
+
+  const handleRowDragEnd = () => {
+    setReorderState(null);
+  };
+
+  const handleStartDrag = (
+    e: React.PointerEvent,
+    row: PlanRow,
+    mode: DragMode,
+  ) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setHoverState(null);
+
+    const startMinutes = row.hour * 60 + row.minute;
+    const maxAvailable = Math.max(
+      MIN_DURATION_MINUTES,
+      TOTAL_DAY_MINUTES - startMinutes,
+    );
+    const durationMinutes = Math.min(row.durationMinutes, maxAvailable);
+
+    const initial: DragState = {
+      rowId: row.id,
+      taskId: row.taskId,
+      mode,
+      initialClientX: e.clientX,
+      initialStartMinutes: startMinutes,
+      initialDurationMinutes: durationMinutes,
+      previewStartMinutes: startMinutes,
+      previewDurationMinutes: durationMinutes,
+      hasMoved: false,
+    };
+
+    dragStateRef.current = initial;
+    setDragState(initial);
+  };
+
   const isTodaySelected = toDateKey(now) === selectedDate;
   const nowTotalMinutes =
     now.getHours() * 60 + now.getMinutes() + now.getSeconds() / 60;
   const currentTimeOffsetPx = (nowTotalMinutes / SLOT_MINUTES) * SLOT_COL_WIDTH;
   const totalTimelineWidth = TOTAL_SLOTS * SLOT_COL_WIDTH;
-  const totalDayMinutes = 24 * 60;
 
   return (
     <section className="space-y-5">
@@ -523,13 +816,12 @@ export function PlanPage() {
       {/* Jira-like Timeline Container */}
       <div className="overflow-hidden rounded-xl border border-border bg-surface shadow-xs">
         <div className="flex">
-          {/* Left Pane: Work / Status / Time (có thể thu gọn) */}
+          {/* Left Pane: Work / Status / Time */}
           <div
             className={`shrink-0 border-r border-border transition-[width] duration-200 ease-in-out ${
               isLeftPaneCollapsed ? "w-14" : "w-[400px] md:w-[480px]"
             }`}
           >
-            {/* Left Header */}
             {isLeftPaneCollapsed ? (
               <div className="flex h-12 items-center justify-center border-b border-border bg-bg/60">
                 <button
@@ -602,21 +894,53 @@ export function PlanPage() {
               )
             ) : (
               rows.map((row) => {
+                const isDraggingThis = dragState?.rowId === row.id;
+                const displayStartMinutes = isDraggingThis
+                  ? dragState.previewStartMinutes
+                  : row.hour * 60 + row.minute;
+                const displayEstMinutes = isDraggingThis
+                  ? dragState.previewDurationMinutes
+                  : row.estimatedMinutes;
+
                 const meta = STATUS_META[row.status];
-                const estLabel = formatEstimatedDuration(row.estimatedMinutes);
+                const estLabel = formatEstimatedDuration(displayEstMinutes);
+
+                // Trạng thái đang kéo thả sắp xếp dòng
+                const isBeingReordered = reorderState?.draggedId === row.id;
+                const isDropTarget =
+                  reorderState &&
+                  reorderState.targetId === row.id &&
+                  reorderState.draggedId !== row.id;
+
+                const dropIndicatorClass = isDropTarget
+                  ? reorderState.position === "above"
+                    ? "border-t-2 border-t-primary"
+                    : "border-b-2 border-b-primary"
+                  : "";
 
                 if (isLeftPaneCollapsed) {
                   return (
                     <div
                       key={row.id}
+                      draggable
+                      onDragStart={(e) => handleRowDragStart(e, row.id)}
+                      onDragOver={(e) => handleRowDragOver(e, row.id)}
+                      onDrop={(e) => handleRowDrop(e, row.id)}
+                      onDragEnd={handleRowDragEnd}
                       onMouseEnter={(e) =>
+                        !dragState &&
+                        !reorderState &&
                         setHoverState({ row, x: e.clientX, y: e.clientY })
                       }
                       onMouseMove={(e) =>
+                        !dragState &&
+                        !reorderState &&
                         setHoverState({ row, x: e.clientX, y: e.clientY })
                       }
                       onMouseLeave={() => setHoverState(null)}
-                      className="flex h-14 items-center justify-center border-b border-border/70 transition-colors hover:bg-bg/40"
+                      className={`flex h-14 cursor-grab items-center justify-center border-b border-border/70 transition-colors hover:bg-bg/40 active:cursor-grabbing ${
+                        isBeingReordered ? "opacity-45" : ""
+                      } ${dropIndicatorClass}`}
                     >
                       <Link
                         to={`/tasks/${row.taskId}`}
@@ -635,39 +959,61 @@ export function PlanPage() {
                 return (
                   <div
                     key={row.id}
-                    className="grid h-14 grid-cols-[1fr_104px_88px] items-center gap-2 border-b border-border/70 px-3 transition-colors hover:bg-bg/40"
+                    draggable
+                    onDragStart={(e) => handleRowDragStart(e, row.id)}
+                    onDragOver={(e) => handleRowDragOver(e, row.id)}
+                    onDrop={(e) => handleRowDrop(e, row.id)}
+                    onDragEnd={handleRowDragEnd}
+                    className={`group/row grid h-14 grid-cols-[1fr_104px_88px] items-center gap-2 border-b border-border/70 px-2.5 transition-colors hover:bg-bg/40 ${
+                      isBeingReordered ? "bg-bg/60 opacity-45" : ""
+                    } ${dropIndicatorClass}`}
                   >
                     <div
-                      className="min-w-0"
+                      className="flex min-w-0 items-center gap-1.5"
                       onMouseEnter={(e) =>
+                        !dragState &&
+                        !reorderState &&
                         setHoverState({ row, x: e.clientX, y: e.clientY })
                       }
                       onMouseMove={(e) =>
+                        !dragState &&
+                        !reorderState &&
                         setHoverState({ row, x: e.clientX, y: e.clientY })
                       }
                       onMouseLeave={() => setHoverState(null)}
                     >
-                      <Link
-                        to={`/tasks/${row.taskId}`}
-                        className="flex items-center gap-1.5 truncate text-sm font-medium text-text hover:text-primary"
+                      {/* Tay nắm kéo đổi thứ tự */}
+                      <span
+                        title="Kéo thả để đổi vị trí task"
+                        className="grid h-6 w-4 shrink-0 cursor-grab place-items-center rounded text-text-secondary/50 transition-colors group-hover/row:text-text-secondary hover:bg-bg active:cursor-grabbing"
                       >
-                        <FolderKanban
-                          size={14}
-                          className="shrink-0 text-primary"
-                        />
-                        <span className="truncate">{row.title}</span>
-                        {row.aiGenerated && (
-                          <Sparkles
-                            size={12}
-                            className="shrink-0 text-amber-500"
+                        <GripVertical size={14} />
+                      </span>
+
+                      <div className="min-w-0 flex-1">
+                        <Link
+                          to={`/tasks/${row.taskId}`}
+                          draggable={false}
+                          className="flex items-center gap-1.5 truncate text-sm font-medium text-text hover:text-primary"
+                        >
+                          <FolderKanban
+                            size={14}
+                            className="shrink-0 text-primary"
                           />
+                          <span className="truncate">{row.title}</span>
+                          {row.aiGenerated && (
+                            <Sparkles
+                              size={12}
+                              className="shrink-0 text-amber-500"
+                            />
+                          )}
+                        </Link>
+                        {row.parentTitle && (
+                          <p className="m-0 truncate pl-5 text-[11px] text-text-secondary">
+                            {row.parentTitle}
+                          </p>
                         )}
-                      </Link>
-                      {row.parentTitle && (
-                        <p className="m-0 truncate pl-5 text-[11px] text-text-secondary">
-                          {row.parentTitle}
-                        </p>
-                      )}
+                      </div>
                     </div>
 
                     <select
@@ -675,6 +1021,7 @@ export function PlanPage() {
                       onChange={(e) =>
                         handleStatusChange(row, e.target.value as TaskStatus)
                       }
+                      onMouseDown={(e) => e.stopPropagation()}
                       aria-label={`Trạng thái ${row.title}`}
                       className={`h-7 cursor-pointer rounded-md border px-2 text-xs font-medium outline-none ${meta.badgeClass}`}
                     >
@@ -685,7 +1032,7 @@ export function PlanPage() {
 
                     <div className="text-right leading-tight">
                       <div className="font-mono text-xs font-medium text-text">
-                        {formatHourMinute(row.hour, row.minute)}
+                        {formatMinutesAsTime(displayStartMinutes)}
                       </div>
                       {estLabel && (
                         <div className="text-[11px] text-text-secondary">
@@ -817,54 +1164,128 @@ export function PlanPage() {
                   <div className="h-36" />
                 ) : (
                   rows.map((row) => {
-                    const startMinutes = row.hour * 60 + row.minute;
+                    const isDraggingThis = dragState?.rowId === row.id;
+                    const isBeingReordered = reorderState?.draggedId === row.id;
+
+                    const startMinutes = isDraggingThis
+                      ? dragState.previewStartMinutes
+                      : row.hour * 60 + row.minute;
+
+                    const maxAvailableMinutes = Math.max(
+                      MIN_DURATION_MINUTES,
+                      TOTAL_DAY_MINUTES - startMinutes,
+                    );
+
+                    const effectiveMinutes = isDraggingThis
+                      ? dragState.previewDurationMinutes
+                      : Math.min(row.durationMinutes, maxAvailableMinutes);
+
                     const leftPx =
                       (startMinutes / SLOT_MINUTES) * SLOT_COL_WIDTH;
-                    const maxAvailableMinutes = Math.max(
-                      15,
-                      totalDayMinutes - startMinutes,
-                    );
-                    const effectiveMinutes = Math.min(
-                      row.durationMinutes,
-                      maxAvailableMinutes,
-                    );
                     const widthPx =
                       (effectiveMinutes / SLOT_MINUTES) * SLOT_COL_WIDTH;
+
                     const meta = STATUS_META[row.status];
                     const estLabel = formatEstimatedDuration(
-                      row.estimatedMinutes,
+                      isDraggingThis
+                        ? effectiveMinutes
+                        : (row.estimatedMinutes ?? effectiveMinutes),
                     );
 
                     return (
                       <div
                         key={row.id}
-                        className="relative flex h-14 items-center border-b border-border/70"
+                        className={`relative flex h-14 items-center border-b border-border/70 ${
+                          isBeingReordered ? "opacity-45" : ""
+                        }`}
                       >
-                        <Link
-                          to={`/tasks/${row.taskId}`}
+                        <div
+                          role="button"
+                          tabIndex={0}
+                          onPointerDown={(e) => handleStartDrag(e, row, "move")}
+                          onClick={() => {
+                            if (justDraggedRef.current || dragState) return;
+                            navigate(`/tasks/${row.taskId}`);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              navigate(`/tasks/${row.taskId}`);
+                            }
+                          }}
                           onMouseEnter={(e) =>
+                            !dragState &&
+                            !reorderState &&
                             setHoverState({ row, x: e.clientX, y: e.clientY })
                           }
                           onMouseMove={(e) =>
+                            !dragState &&
+                            !reorderState &&
                             setHoverState({ row, x: e.clientX, y: e.clientY })
                           }
                           onMouseLeave={() => setHoverState(null)}
                           style={{
                             left: `${leftPx}px`,
-                            width: `${Math.max(widthPx, 40)}px`,
+                            width: `${Math.max(widthPx, 30)}px`,
                           }}
-                          className={`group absolute z-10 flex h-8 items-center gap-1.5 overflow-hidden rounded-md border px-2 text-xs font-medium shadow-xs transition-transform hover:z-30 hover:scale-[1.01] ${meta.barClass}`}
+                          className={`group absolute flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium shadow-xs select-none ${
+                            isDraggingThis
+                              ? `z-30 shadow-md ring-2 ring-white/70 ${
+                                  dragState.mode === "move"
+                                    ? "cursor-grabbing"
+                                    : "cursor-ew-resize"
+                                }`
+                              : "z-10 cursor-grab transition-transform hover:z-20 hover:scale-[1.01] active:cursor-grabbing"
+                          } ${meta.barClass}`}
                         >
-                          <span className="shrink-0 font-mono text-[11px] opacity-90">
-                            {formatHourMinute(row.hour, row.minute)}
-                          </span>
-                          <span className="truncate">{row.title}</span>
-                          {estLabel && (
-                            <span className="ml-auto shrink-0 rounded bg-black/15 px-1.5 py-0.5 font-mono text-[10px] opacity-95">
-                              {estLabel}
-                            </span>
+                          {/* Badge hiển thị khung giờ trực tiếp khi đang kéo/kéo giãn */}
+                          {isDraggingThis && (
+                            <div className="pointer-events-none absolute -top-6 left-1/2 -translate-x-1/2 rounded bg-slate-900 px-2 py-0.5 font-mono text-[10px] font-semibold whitespace-nowrap text-white shadow-md">
+                              {formatMinutesAsTime(startMinutes)} –{" "}
+                              {formatMinutesAsTime(
+                                startMinutes + effectiveMinutes,
+                              )}{" "}
+                              ({estLabel})
+                            </div>
                           )}
-                        </Link>
+
+                          {/* Tay nắm kéo giãn bên trái (đổi giờ bắt đầu) */}
+                          <div
+                            onPointerDown={(e) =>
+                              handleStartDrag(e, row, "resize-left")
+                            }
+                            onClick={(e) => e.stopPropagation()}
+                            title="Kéo để thay đổi giờ bắt đầu"
+                            className="group/handle absolute top-0 bottom-0 left-0 z-20 flex w-2.5 cursor-ew-resize items-center justify-center rounded-l-md hover:bg-black/20"
+                          >
+                            <span className="h-3.5 w-[2px] rounded-full bg-white/80 opacity-0 transition-opacity group-hover:opacity-100 group-hover/handle:opacity-100" />
+                          </div>
+
+                          {/* Nội dung thanh bar */}
+                          <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+                            <span className="shrink-0 font-mono text-[11px] opacity-90">
+                              {formatMinutesAsTime(startMinutes)}
+                            </span>
+                            <span className="truncate">{row.title}</span>
+                            {estLabel && (
+                              <span className="ml-auto shrink-0 rounded bg-black/15 px-1.5 py-0.5 font-mono text-[10px] opacity-95">
+                                {estLabel}
+                              </span>
+                            )}
+                          </div>
+
+                          {/* Tay nắm kéo giãn bên phải (đổi thời lượng) */}
+                          <div
+                            onPointerDown={(e) =>
+                              handleStartDrag(e, row, "resize-right")
+                            }
+                            onClick={(e) => e.stopPropagation()}
+                            title="Kéo để thay đổi thời lượng"
+                            className="group/handle absolute top-0 right-0 bottom-0 z-20 flex w-2.5 cursor-ew-resize items-center justify-center rounded-r-md hover:bg-black/20"
+                          >
+                            <span className="h-3.5 w-[2px] rounded-full bg-white/80 opacity-0 transition-opacity group-hover:opacity-100 group-hover/handle:opacity-100" />
+                          </div>
+                        </div>
                       </div>
                     );
                   })
@@ -878,8 +1299,10 @@ export function PlanPage() {
         </div>
       </div>
 
-      {/* Floating Tooltip */}
-      {hoverState && <SubtaskFloatingTooltip hoverState={hoverState} />}
+      {/* Floating Tooltip (ẩn khi đang kéo) */}
+      {hoverState && !dragState && !reorderState && (
+        <SubtaskFloatingTooltip hoverState={hoverState} />
+      )}
     </section>
   );
 }

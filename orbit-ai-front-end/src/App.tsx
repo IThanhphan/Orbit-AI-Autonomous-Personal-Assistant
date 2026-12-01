@@ -13,6 +13,7 @@ import { ChatPage } from "./pages/ChatPage";
 import { TasksPage } from "./pages/TasksPage";
 import { TaskDetailPage } from "./pages/TaskDetailPage";
 import { PlanPage } from "./pages/PlanPage";
+import { CalendarPage } from "./pages/CalendarPage";
 import { useLocation } from "react-router-dom";
 
 function MainLayout() {
@@ -78,6 +79,7 @@ export function App() {
           <Route path="tasks" element={<TasksPage />} />
           <Route path="tasks/:taskId" element={<TaskDetailPage />} />
           <Route path="plans" element={<PlanPage />} />
+          <Route path="calendar" element={<CalendarPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
       </Routes>
