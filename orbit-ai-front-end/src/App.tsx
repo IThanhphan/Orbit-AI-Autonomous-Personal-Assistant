@@ -14,6 +14,7 @@ import { TasksPage } from "./pages/TasksPage";
 import { TaskDetailPage } from "./pages/TaskDetailPage";
 import { PlanPage } from "./pages/PlanPage";
 import { CalendarPage } from "./pages/CalendarPage";
+import { ActivityPage } from "./pages/ActivityPage";
 import { useLocation } from "react-router-dom";
 
 function MainLayout() {
@@ -80,6 +81,7 @@ export function App() {
           <Route path="tasks/:taskId" element={<TaskDetailPage />} />
           <Route path="plans" element={<PlanPage />} />
           <Route path="calendar" element={<CalendarPage />} />
+          <Route path="activity" element={<ActivityPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
       </Routes>
